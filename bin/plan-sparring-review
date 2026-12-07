@@ -37,7 +37,14 @@ if [ ! -s "$dir/plan.md" ]; then
   [ -n "$pf" ] && die "the captured plan in $dir is empty, and the plan file ($pf) could not be read either. Call ExitPlanMode once and run this again; if it stays empty, report it as a plugin bug."
   die "no plan captured in $dir yet - call ExitPlanMode once so the hook can capture the current draft, then run this again"
 fi
-command -v "$PS_BACKEND_BIN" >/dev/null 2>&1 || die "\"$PS_BACKEND_BIN\" not found on PATH"
+# Set exactly when the fallback reviews this round, to the reason the digest prints. A missing
+# primary is the first of the two reasons; the second is found after the primary ran.
+fallback_why=""
+if ! command -v "$PS_BACKEND_BIN" >/dev/null 2>&1; then
+  command -v "$PS_FALLBACK_BIN" >/dev/null 2>&1 \
+    || die "neither \"$PS_BACKEND_BIN\" nor its fallback \"$PS_FALLBACK_BIN\" is on PATH"
+  fallback_why="the \"$PS_BACKEND_BIN\" CLI is not on PATH"
+fi
 # ps_num, not a digit filter of its own: `08` survives such a filter and is then FATAL inside the
 # $(( )) of the deadline below - after the backend has been forked, so the runner dies without a
 # digest and leaves the CLI orphaned. The message names PLAN_SPARRING_TIMEOUT because only a value
@@ -100,6 +107,9 @@ round=$(( $(ps_num "$prev_round") + 1 ))
 # the more informative of the two, and wrong in no way the user can act on.
 route=$(cat "$dir/route" 2>/dev/null || true)
 thread=$(cat "$dir/thread" 2>/dev/null || true)
+# One conversation per vendor: a Codex id handed to `claude --resume` - or the other way round -
+# fails the round. The account switch below is Codex's alone and leaves this one alone.
+fthread=$(cat "$dir/thread-fallback" 2>/dev/null || true)
 
 # A conversation lives in the account that started it, so a switch cannot resume into it. Dropping
 # the id starts a fresh conversation, which is exactly what the new account needs.
@@ -111,7 +121,7 @@ fi
 
 # resume runs in the CURRENT directory, so later rounds must start where round 1 did.
 if [ "$round" -gt 1 ] && [ -s "$dir/cwd" ]; then cd "$(cat "$dir/cwd")" 2>/dev/null || true; else printf '%s' "$PWD" > "$dir/cwd"; fi
-[ "$round" -gt 1 ] && [ -z "$thread" ] && [ "$switched" -eq 0 ] && printf 'plan-sparring: no thread id from the previous round, starting a fresh conversation.\n' >&2
+[ "$round" -gt 1 ] && [ -z "$thread" ] && [ "$switched" -eq 0 ] && [ -z "$fallback_why" ] && printf 'plan-sparring: no thread id from the previous round, starting a fresh conversation.\n' >&2
 
 if [ "$round" -eq 1 ]; then
   header="You are the sparring partner for a Claude Code implementation plan. Be adversarial, but
@@ -165,8 +175,11 @@ $(cat "$dir/plan.md")"
 #   ps_backend_run     prompt as one argument in, review into the -o file, last non-empty line
 #                      exactly "VERDICT: AGREED" or "VERDICT: OBJECTIONS".
 #   ps_backend_thread  the round's log in, the CLI's own conversation id on stdout, or nothing.
+# Below them, the fallback: ps_backend_exhausted decides from the primary's log whether it may take
+# over, ps_fallback_run is its ps_backend_run. Nothing else knows how either CLI is called.
 # `exec` matters: it replaces the background subshell with the CLI, so the pid we may have to kill
 # is the CLI itself and not a parent that would leave it orphaned.
+# shellcheck disable=SC2329 # started through run_reviewer
 ps_backend_run() {
   local out="$1" log="$2"
   # Which variable carries the account is vendor protocol, so it lives here with the rest of it.
@@ -189,6 +202,49 @@ ps_backend_run() {
 # matches; head -1 wins even for a plan whose own line starts that way, because the header is
 # printed first.
 ps_backend_thread() { grep -oE '^session id: [0-9a-fA-F-]{8,}' "$1" 2>/dev/null | head -1 | awk '{print $3}'; }
+# Did the primary refuse the round for a reason another vendor fixes - credits, quota, login? Prints
+# that line and returns 0; anything else returns 1 and stays an ordinary failed round. Every line
+# that is a verbatim line of the prompt is dropped first: the CLI echoes the prompt, plan and all,
+# into its log, and a plan that MENTIONS "out of credits" must not turn a network error into a
+# fallback. Measured on 2026-12-07 with codex 0.164.0: the echo is verbatim, and the error is
+# "ERROR: Your workspace is out of credits. Add credits to continue." on a line of its own.
+ps_backend_exhausted() {
+  local hit
+  hit=$(grep -vxF -f <(printf '%s\n' "$prompt") "$1" 2>/dev/null \
+        | grep -iE -m1 'out of credits|add credits|usage limit|quota|unauthorized|not logged in|codex login')
+  [ -n "$hit" ] || return 1
+  printf '%s' "$hit" | tr -d '[:cntrl:]' | cut -c1-120
+}
+
+# The fallback reviewer's protocol, same contract as ps_backend_run. Read-only through --tools
+# (which takes several values, so only the = form keeps it from swallowing the next argument).
+# The session id is generated here and written as the log's first line in the header form
+# ps_backend_thread reads back - so the output can stay plain text and the review file is the CLI's
+# stdout as it is. Without /dev/urandom there is no id: the round runs, the next one starts fresh.
+# shellcheck disable=SC2329 # started through run_reviewer
+ps_fallback_run() {
+  local out="$1" log="$2" id=""
+  local args=(-p "$prompt" --model "$PS_FALLBACK_MODEL" "--tools=Read,Grep,Glob")
+  # The nested claude loads this plugin too, and its UserPromptSubmit hook would read the plan in
+  # the prompt as a user prompt - "#autoplan" in a plan would open a phase nobody is watching.
+  export PLAN_SPARRING_OFF=1
+  [ -z "$PS_FALLBACK_CONFIG_DIR" ] || export CLAUDE_CONFIG_DIR="$PS_FALLBACK_CONFIG_DIR"
+  if [ -n "$fthread" ]; then
+    id="$fthread"; args+=(--resume "$id")
+  else
+    id=$(ps_uuid) && args+=(--session-id "$id")
+  fi
+  printf '%s\n' "${id:+session id: $id}" > "$log"
+  exec "$PS_FALLBACK_BIN" "${args[@]}" </dev/null >"$out" 2>>"$log"
+}
+# --session-id insists on a valid UUID, so version and variant bits are set as v4 has them.
+# shellcheck disable=SC2329 # called from ps_fallback_run
+ps_uuid() {
+  local h
+  h=$(head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  [ "${#h}" -eq 32 ] || return 1
+  printf '%s-%s-4%s-%x%s-%s' "${h:0:8}" "${h:8:4}" "${h:13:3}" $(( 8 + 0x${h:16:1} % 4 )) "${h:17:3}" "${h:20:12}"
+}
 # -----------------------------------------------------------------------------
 
 # Keep the draft we are about to review, so the next round can show what changed. Only the
@@ -229,36 +285,61 @@ esac
 # dead CLI the duration is the more interesting half of the digest. Initialised here because
 # digest() is defined before the run and set -u would kill the caller mid-report.
 secs=0
+# Who answers this round: who and model go into messages and the receipt, rv into the digest. All
+# three switch when the fallback takes over, and rv then names no account: the Codex login did not
+# review that round.
+who="$PS_BACKEND_NAME"; model="$PS_MODEL"; rv="$PS_BACKEND_NAME${account:+ ($account)} $PS_MODEL $PS_EFFORT"
 digest() {   # $1 = the "back" block, $2 = the "next" line
-  printf '\n%s\n%s\n%s\nnext   %s\n' \
-    "plan-sparring · $where · $PS_BACKEND_NAME${account:+ ($account)} $PS_MODEL $PS_EFFORT · ${secs}s" \
-    "$sent" "$1" "$2"
+  printf '\n%s\n' "plan-sparring · $where · $rv · ${secs}s"
+  [ -z "$fallback_why" ] || printf 'note   %s ran as fallback: %s\n' "$PS_FALLBACK_NAME" "$fallback_why"
+  printf '%s\n%s\nnext   %s\n' "$sent" "$1" "$2"
 }
 # Failures used to print nothing but an error, which is exactly when the transcript went dark.
 fail_digest() { digest "back   FAILED — $1" "$2"; ps_fail; die "$1"; }
 
+# Starts the CLI through $1 in the background and waits for it under the deadline. Sets rc and
+# timed_out; secs adds up, so a fallback round reports what the whole round cost.
+run_reviewer() {
+  local t0
+  t0=$(date +%s)
+  "$1" "$out" "$log" & pid=$!
+  trap 'kill -TERM "$pid" 2>/dev/null; exit 130' INT TERM HUP
+  deadline=$(( $(date +%s) + PS_TIMEOUT )); timed_out=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      kill -TERM "$pid" 2>/dev/null
+      for _ in 1 2 3; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+      kill -KILL "$pid" 2>/dev/null; timed_out=1; break
+    fi
+    sleep 2
+  done
+  wait "$pid" 2>/dev/null; rc=$?
+  trap - INT TERM HUP
+  secs=$(( secs + $(date +%s) - t0 ))
+}
+
 out="$dir/review-$round.txt"; log="$dir/log-$round.txt"; rm -f "$out"
-printf 'plan-sparring: round %s, asking %s%s (%s, effort %s, timeout %ss)...\n' "$round" "$PS_BACKEND_NAME" "${account:+ ($account)}" "$PS_MODEL" "$PS_EFFORT" "$PS_TIMEOUT" >&2
-
-t0=$(date +%s)
-ps_backend_run "$out" "$log" & pid=$!
-trap 'kill -TERM "$pid" 2>/dev/null; exit 130' INT TERM HUP
-deadline=$(( $(date +%s) + PS_TIMEOUT )); timed_out=0
-while kill -0 "$pid" 2>/dev/null; do
-  if [ "$(date +%s)" -ge "$deadline" ]; then
-    kill -TERM "$pid" 2>/dev/null
-    for _ in 1 2 3; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-    kill -KILL "$pid" 2>/dev/null; timed_out=1; break
+if [ -z "$fallback_why" ]; then
+  printf 'plan-sparring: round %s, asking %s%s (%s, effort %s, timeout %ss)...\n' "$round" "$PS_BACKEND_NAME" "${account:+ ($account)}" "$PS_MODEL" "$PS_EFFORT" "$PS_TIMEOUT" >&2
+  run_reviewer ps_backend_run
+  # Only a refusal another vendor can fix hands the round over. A timeout does not: the next
+  # reviewer would most likely wait just as long, and the user should hear about the first.
+  if [ "$timed_out" -eq 0 ] && { [ "$rc" -ne 0 ] || [ ! -s "$out" ]; } \
+     && command -v "$PS_FALLBACK_BIN" >/dev/null 2>&1 && why=$(ps_backend_exhausted "$log"); then
+    fallback_why="$PS_BACKEND_NAME could not run: $why"
   fi
-  sleep 2
-done
-wait "$pid" 2>/dev/null; rc=$?
-trap - INT TERM HUP
-secs=$(( $(date +%s) - t0 ))
+fi
+if [ -n "$fallback_why" ]; then
+  # Its own log, so the primary's error stays readable next to it.
+  who="$PS_FALLBACK_NAME"; model="$PS_FALLBACK_MODEL"; rv="$PS_FALLBACK_NAME $PS_FALLBACK_MODEL"
+  log="$dir/log-$round-fallback.txt"; rm -f "$out"
+  printf 'plan-sparring: %s, round %s goes to %s (%s, timeout %ss)...\n' "$fallback_why" "$round" "$PS_FALLBACK_NAME" "$PS_FALLBACK_MODEL" "$PS_TIMEOUT" >&2
+  run_reviewer ps_fallback_run
+fi
 
-[ "$timed_out" -eq 1 ] && fail_digest "$PS_BACKEND_NAME did not answer within ${PS_TIMEOUT}s and was killed" "raise PLAN_SPARRING_TIMEOUT and run this again, or ask the user how to proceed"
-[ "$rc" -ne 0 ] && { tail -5 "$log" 2>/dev/null >&2; fail_digest "$PS_BACKEND_NAME exited with status $rc" "check the error above, then run this again"; }
-[ -s "$out" ] || fail_digest "$PS_BACKEND_NAME returned an empty review" "run this again; if it repeats, ask the user how to proceed"
+[ "$timed_out" -eq 1 ] && fail_digest "$who did not answer within ${PS_TIMEOUT}s and was killed" "raise PLAN_SPARRING_TIMEOUT and run this again, or ask the user how to proceed"
+[ "$rc" -ne 0 ] && { tail -5 "$log" 2>/dev/null >&2; fail_digest "$who exited with status $rc" "check the error above, then run this again"; }
+[ -s "$out" ] || fail_digest "$who returned an empty review" "run this again; if it repeats, ask the user how to proceed"
 
 # One verdict, as the final non-empty line, exactly as asked for. Anything else - a truncated
 # answer, a service error printed as prose, a stray earlier VERDICT line - is not a review.
@@ -267,17 +348,23 @@ verdict="${verdict#"${verdict%%[![:space:]]*}"}"; verdict="${verdict%"${verdict#
 case "$verdict" in
   "VERDICT: AGREED")     outcome=agreed ;;
   "VERDICT: OBJECTIONS") outcome=objections ;;
-  *) fail_digest "$PS_BACKEND_NAME did not end with a verdict line (last line: ${verdict:-<empty>})" "run this again; if it repeats, ask the user how to proceed" ;;
+  *) fail_digest "$who did not end with a verdict line (last line: ${verdict:-<empty>})" "run this again; if it repeats, ask the user how to proceed" ;;
 esac
 
-[ "$(cat "$dir/id" 2>/dev/null || true)" = "$epoch_before" ] || die "the planning round changed while $PS_BACKEND_NAME was working; no receipt was written. Call ExitPlanMode again and rerun this."
-[ "$(ps_sha "$dir/plan.md")" = "$sha_before" ] || die "the plan changed while $PS_BACKEND_NAME was working; no receipt was written. Rerun this command to review the current plan."
+[ "$(cat "$dir/id" 2>/dev/null || true)" = "$epoch_before" ] || die "the planning round changed while $who was working; no receipt was written. Call ExitPlanMode again and rerun this."
+[ "$(ps_sha "$dir/plan.md")" = "$sha_before" ] || die "the plan changed while $who was working; no receipt was written. Rerun this command to review the current plan."
 
-[ -n "$thread" ] || { thread=$(ps_backend_thread "$log"); printf '%s' "$thread" > "$dir/thread"; }
+# The fallback's log opens with the same header line, written by ps_fallback_run, so one reader
+# serves both - into the thread file of whoever answered.
+if [ -n "$fallback_why" ]; then
+  [ -n "$fthread" ] || { fthread=$(ps_backend_thread "$log"); printf '%s' "$fthread" > "$dir/thread-fallback"; }
+else
+  [ -n "$thread" ] || { thread=$(ps_backend_thread "$log"); printf '%s' "$thread" > "$dir/thread"; }
+fi
 
 points=$(ps_headlines "$out")
 
-if ! { jq -n --arg e "$epoch_before" --arg b "$PS_BACKEND_NAME" --arg m "$PS_MODEL" \
+if ! { jq -n --arg e "$epoch_before" --arg b "$who" --arg m "$model" \
         --argjson r "$round" --arg ih "$sha_before" --arg o "$outcome" \
         --arg hl "$points" --arg ac "$account" \
         '{epoch:$e, backend:$b, account:$ac, model:$m, round:$r, input_sha256:$ih, status:"ok",

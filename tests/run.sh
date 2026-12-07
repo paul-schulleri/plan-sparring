@@ -11,6 +11,10 @@ RUNNER="$ROOT/bin/plan-sparring-review"
 export TMPDIR; TMPDIR="$(mktemp -d)" || { echo "mktemp failed"; exit 1; }
 [ -d "$TMPDIR" ] && [ -w "$TMPDIR" ] || { echo "test tmpdir unusable"; exit 1; }
 export PLAN_SPARRING_BIN="$HERE/fake-backend"
+# The developer's real claude must never be reached: a test that falls back by accident would make
+# a network call and pass or fail on someone's account. The fallback tests name the fake explicitly.
+export PLAN_SPARRING_FALLBACK_BIN=/nonexistent-claude
+unset PLAN_SPARRING_FALLBACK_CLAUDE_CONFIG_DIR
 # The developer running the suite may have accounts configured for their own use. Inherited,
 # they would turn on the account question for every test that does not expect it and fail the
 # suite on a working plugin. Each account test sets the variable it needs explicitly.
@@ -954,6 +958,102 @@ echo 2 > "$DO/fails"; printf '# p\n' > "$DO/plan.md"
 o=$(w sO "$TMPDIR/src.txt" "$TO" | bash "$HOOK"); has "a failing backend halts the run" "$(printf '%s' "$o" | reason)" "$PS_LABEL_RETRY"
 o=$(sh_ sO "$(printf '%q --epoch %q' "$ROOT/bin/plan-sparring-review" "$DO")" "$TO" | bash "$HOOK")
 check "and the review may still be retried" "$o" ""
+
+echo "== fallback to Opus =="
+FC="$HERE/fake-claude"; FL="$TMPDIR/fake-claude.log"; NOC=/nonexistent-cli
+# No Codex at all, but claude: the plugin must not step aside - that is the case the fallback is for.
+TF="$TMPDIR/tf.jsonl"; : > "$TF"
+o=$(ups sF1 plan "$TF" | PLAN_SPARRING_BIN=$NOC PLAN_SPARRING_FALLBACK_BIN="$FC" bash "$HOOK")
+has "without codex but with claude the route is offered" "$o" "$PS_QUESTION"
+DF1=$(ps_epoch_dir sF1)
+[ -f "$DF1/skip" ] && bad "and nothing is skipped" || ok "and nothing is skipped"
+answer "$PS_LABEL_SPAR" >> "$TF"
+o=$(gate sF1 "$TF" "plan f1" | PLAN_SPARRING_BIN=$NOC PLAN_SPARRING_FALLBACK_BIN="$FC" bash "$HOOK")
+check "the gate hands the draft over" "$(printf '%s' "$o" | decision)" "deny"
+hasnt "instead of calling the reviewer missing" "$(printf '%s' "$o" | reason)" "not on PATH"
+: > "$FL"
+o=$(PLAN_SPARRING_BIN=$NOC PLAN_SPARRING_FALLBACK_BIN="$FC" FAKE_CLAUDE_LOG="$FL" FAKE_CLAUDE_MODE=objections \
+    env -u CLAUDE_CONFIG_DIR bash "$RUNNER" --epoch "$DF1" 2>&1); rc=$?
+check "Opus reviews when codex is missing" "$rc" "0"
+check "the receipt names the reviewer that ran" "$(jq -r .backend "$DF1/receipt.json")" "Opus"
+check "and its model" "$(jq -r .model "$DF1/receipt.json")" "claude-opus-5-5"
+has "the digest says Opus ran as fallback" "$o" "Opus ran as fallback"
+has "and why" "$o" "not on PATH"
+has "the fallback asks for Opus 5.5" "$(cat "$FL")" "--model claude-opus-5-5"
+has "with read-only tools only" "$(cat "$FL")" "--tools=Read,Grep,Glob"
+has "with this plugin switched off inside it" "$(cat "$FL")" "off=1"
+has "and the caller's login when no config dir is set" "$(cat "$FL")" "config=unset"
+sid1=$(cat "$DF1/thread-fallback" 2>/dev/null)
+has "round 1 starts its own session" "$(cat "$FL")" "--session-id $sid1"
+check "with a uuid as its id" "$(printf '%s' "$sid1" | grep -cE '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')" "1"
+[ -s "$DF1/thread" ] && bad "an Opus id never lands in the Codex thread" || ok "an Opus id never lands in the Codex thread"
+gate sF1 "$TF" "plan f1 revised" | PLAN_SPARRING_BIN=$NOC PLAN_SPARRING_FALLBACK_BIN="$FC" bash "$HOOK" >/dev/null
+: > "$FL"
+PLAN_SPARRING_BIN=$NOC PLAN_SPARRING_FALLBACK_BIN="$FC" FAKE_CLAUDE_LOG="$FL" \
+  PLAN_SPARRING_FALLBACK_CLAUDE_CONFIG_DIR="$TMPDIR/cc" bash "$RUNNER" --epoch "$DF1" >/dev/null 2>&1
+has "round 2 resumes the Opus session" "$(cat "$FL")" "--resume $sid1"
+hasnt "instead of starting another" "$(cat "$FL")" "--session-id"
+has "the configured config dir reaches claude" "$(cat "$FL")" "config=$TMPDIR/cc"
+o=$(gate sF1 "$TF" "plan f1 revised" | PLAN_SPARRING_BIN=$NOC PLAN_SPARRING_FALLBACK_BIN="$FC" bash "$HOOK")
+check "an Opus agreement opens the gate" "$(printf '%s' "$o" | decision)" "allow"
+o=$(PLAN_SPARRING_BIN=$NOC bash "$RUNNER" --epoch "$DF1" 2>&1)
+has "with neither CLI the runner names both" "$o" "/nonexistent-claude"
+
+# Codex present but out of credits: the measured message.
+fb_epoch() {   # $1 sid, $2 plan text -> a fresh epoch on the pass route, plan captured
+  local t="$TMPDIR/$1.jsonl"; : > "$t"; ups "$1" plan "$t" | bash "$HOOK" >/dev/null
+  answer "$PS_LABEL_PASS" >> "$t"; gate "$1" "$t" "$2" | bash "$HOOK" >/dev/null
+}
+fb_epoch sF2 "plan f2"; DF2=$(ps_epoch_dir sF2); : > "$FL"
+o=$(FAKE_MODE=credits PLAN_SPARRING_FALLBACK_BIN="$FC" FAKE_CLAUDE_LOG="$FL" bash "$RUNNER" --epoch "$DF2" 2>&1); rc=$?
+check "a credit error falls back to Opus" "$rc" "0"
+check "and Opus wrote the receipt" "$(jq -r .backend "$DF2/receipt.json")" "Opus"
+has "the digest quotes why Codex did not run" "$o" "out of credits"
+check "a fallback round is not a failure" "$(cat "$DF2/fails")" "0"
+[ -s "$DF2/log-1.txt" ] && ok "the Codex log is kept" || bad "the Codex log is kept"
+fb_epoch sF3 "plan f3"; DF3=$(ps_epoch_dir sF3)
+o=$(FAKE_MODE=credits bash "$RUNNER" --epoch "$DF3" 2>&1); rc=$?
+[ "$rc" -ne 0 ] && ok "a credit error without claude still fails" || bad "a credit error without claude still fails"
+[ -f "$DF3/receipt.json" ] && bad "and writes no receipt" || ok "and writes no receipt"
+# A plan that talks about credits, and an unrelated failure: the prompt echo must not count.
+fb_epoch sF4 "Handle: Your workspace is out of credits. Add credits to continue."; DF4=$(ps_epoch_dir sF4); : > "$FL"
+o=$(FAKE_MODE=echofail PLAN_SPARRING_FALLBACK_BIN="$FC" FAKE_CLAUDE_LOG="$FL" bash "$RUNNER" --epoch "$DF4" 2>&1); rc=$?
+[ "$rc" -ne 0 ] && ok "an unrelated Codex failure does not fall back" || bad "an unrelated Codex failure does not fall back"
+[ -s "$FL" ] && bad "and claude is never called" || ok "and claude is never called"
+check "and the failure is counted" "$(cat "$DF4/fails")" "1"
+fb_epoch sF5 "plan f5"; DF5=$(ps_epoch_dir sF5); : > "$FL"
+FAKE_MODE=agreed PLAN_SPARRING_FALLBACK_BIN="$FC" FAKE_CLAUDE_LOG="$FL" bash "$RUNNER" --epoch "$DF5" >/dev/null 2>&1
+[ -s "$FL" ] && bad "a working Codex never calls claude" || ok "a working Codex never calls claude"
+# Opus is held to the same contract as Codex.
+fb_epoch sF6 "plan f6"; DF6=$(ps_epoch_dir sF6)
+o=$(FAKE_MODE=credits FAKE_CLAUDE_MODE=garbage PLAN_SPARRING_FALLBACK_BIN="$FC" bash "$RUNNER" --epoch "$DF6" 2>&1); rc=$?
+[ "$rc" -ne 0 ] && ok "Opus without a verdict line fails" || bad "Opus without a verdict line fails"
+has "and says which reviewer it was" "$o" "Opus did not end with a verdict line"
+[ -f "$DF6/receipt.json" ] && bad "and writes no receipt" || ok "and writes no receipt"
+o=$(FAKE_MODE=credits FAKE_CLAUDE_MODE=fail PLAN_SPARRING_FALLBACK_BIN="$FC" bash "$RUNNER" --epoch "$DF6" 2>&1)
+has "a dead Opus is reported as Opus" "$o" "Opus exited with status 4"
+check "and both failures are counted" "$(cat "$DF6/fails")" "2"
+
+# Auto mode on the fallback: the phase opens, the budget holds, agreement ends the phase.
+TAF="$TMPDIR/taf.jsonl"; : > "$TAF"
+o=$(upsp sAF auto "$TAF" "#autoplan x" | PLAN_SPARRING_BIN=$NOC bash "$HOOK")
+[ -d "$(ps_auto_dir sAF)" ] && bad "with neither CLI #autoplan opens nothing" || ok "with neither CLI #autoplan opens nothing"
+PLAN_SPARRING_MAX_ROUNDS=1 upsp sAF auto "$TAF" "#autoplan x" \
+  | PLAN_SPARRING_MAX_ROUNDS=1 PLAN_SPARRING_BIN=$NOC PLAN_SPARRING_FALLBACK_BIN="$FC" bash "$HOOK" >/dev/null
+DAF=$(ps_auto_dir sAF)
+[ -d "$DAF" ] && ok "without codex #autoplan opens on the fallback" || bad "without codex #autoplan opens on the fallback"
+echo "plan af1" > "$DAF/plan.md"
+o=$(PLAN_SPARRING_MAX_ROUNDS=1 FAKE_MODE=credits FAKE_CLAUDE_MODE=objections PLAN_SPARRING_FALLBACK_BIN="$FC" \
+    bash "$RUNNER" --epoch "$DAF" 2>&1)
+has "the last fallback round says the run halts" "$o" "$PS_LABEL_STOP_AUTO"
+echo "plan af2" > "$DAF/plan.md"
+PLAN_SPARRING_MAX_ROUNDS=1 FAKE_MODE=credits PLAN_SPARRING_FALLBACK_BIN="$FC" bash "$RUNNER" --epoch "$DAF" >/dev/null 2>&1; rc=$?
+[ "$rc" -ne 0 ] && ok "the budget holds on the fallback too" || bad "the budget holds on the fallback too"
+upsp sAG auto "$TAF" "#autoplan y" | bash "$HOOK" >/dev/null; DAG=$(ps_auto_dir sAG)
+echo "plan ag" > "$DAG/plan.md"
+o=$(FAKE_MODE=credits PLAN_SPARRING_FALLBACK_BIN="$FC" bash "$RUNNER" --epoch "$DAG" 2>&1)
+has "an Opus agreement says to implement" "$o" "start implementing"
+check "and ends the phase for the reviewed text" "$(sed -n 2p "$DAG/done" 2>/dev/null)" "$(ps_sha "$DAG/plan.md")"
 
 # The number in the README is a fact about this file, so this file checks it. It drifted by 20
 # once already. Count failed assertions too, so a test failure does not invent a README failure.
