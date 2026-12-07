@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Stand-in for the claude CLI, the fallback reviewer, so the tests need no network and no auth.
+# The review goes to stdout, as `claude -p` prints it. Every call appends its argv and the two
+# environment variables the runner is meant to set to $FAKE_CLAUDE_LOG, one call per line.
+# FAKE_CLAUDE_MODE: agreed | objections | garbage | fail
+set -uo pipefail
+[ -z "${FAKE_CLAUDE_LOG:-}" ] || printf 'argv=%s|config=%s|off=%s\n' "$*" \
+  "${CLAUDE_CONFIG_DIR:-unset}" "${PLAN_SPARRING_OFF:-unset}" >> "$FAKE_CLAUDE_LOG"
+case "${FAKE_CLAUDE_MODE:-agreed}" in
+  fail)       echo "claude: boom" >&2; exit 4 ;;
+  garbage)    echo "API Error: overloaded" ;;
+  objections) printf 'SUMMARY BEGIN\n- opus objects\nSUMMARY END\nDetail.\nVERDICT: OBJECTIONS\n' ;;
+  *)          printf 'SUMMARY BEGIN\n- opus checked it\nSUMMARY END\nFine.\nVERDICT: AGREED\n' ;;
+esac
+exit 0

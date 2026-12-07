@@ -49,10 +49,12 @@ a rejection — it is how your draft reaches the reviewer at all.
 
 - Claude Code
 - the [`codex`](https://developers.openai.com/codex) CLI, signed in
+- optionally the `claude` CLI, signed in, as the [fallback reviewer](#fallback-to-opus)
 - `jq`
 - bash — macOS and Linux. On Windows the hooks are no-ops unless you run Claude Code under Git Bash.
 
-Without `codex` on your `PATH` the plugin says so once and stays out of the way.
+Without `codex` on your `PATH` the [fallback](#fallback-to-opus) reviews instead. Without either,
+the plugin says so once and stays out of the way.
 
 ## Install
 
@@ -141,6 +143,8 @@ the gate does not recognise. You always get to your plan, as a visible decision.
 | `PLAN_SPARRING_ACCOUNTS` | unset | one `Name=directory` per line, one per login. Two or more turn on the account question; one is used without asking; unset leaves the CLI's home alone. See [Two accounts](#two-accounts) |
 | `PLAN_SPARRING_BACKEND_NAME` | `Codex` | what the reviewer is called in the route labels, messages and digest. Change it together with `PLAN_SPARRING_BIN` |
 | `PLAN_SPARRING_AUTO_ACCOUNT` | unset | the account an [auto mode](#auto-mode) phase is reviewed by. Required when two or more accounts are configured, since auto mode cannot ask |
+| `PLAN_SPARRING_FALLBACK_BIN` | `claude` | the [fallback](#fallback-to-opus) CLI. A name that is not on `PATH` turns the fallback off |
+| `PLAN_SPARRING_FALLBACK_CLAUDE_CONFIG_DIR` | unset | passed to the fallback as `CLAUDE_CONFIG_DIR`, to pick its login. Unset leaves the CLI's default login |
 | `PLAN_SPARRING_PLAN_CHECK` | unset | auto mode only: a command run with the plan file as its last argument before every review round. Non-zero exit stops that round before it reaches the reviewer, and its output becomes the reason |
 
 ## Auto mode
@@ -170,6 +174,31 @@ There is deliberately no "go ahead as it stands" in auto mode: an answer cannot 
 draft it was given for, and you are at the keyboard anyway once the run has stopped.
 
 Start a session meant for auto mode in Auto mode, not in plan mode: leaving plan mode needs you.
+
+## Fallback to Opus
+
+Codex reviews whenever it can. When it cannot run at all, Claude Opus 5.5 (`claude-opus-5-5`)
+reviews the same round through `claude -p`:
+
+- the `codex` CLI is not on `PATH`, or
+- a Codex run fails with a credit, quota, usage-limit or login error - for example
+  `Your workspace is out of credits. Add credits to continue.`
+
+Any other Codex failure, and a Codex timeout, stays a failed round as before. The fallback gets the
+same prompt, runs read-only (`--tools=Read,Grep,Glob`) with this plugin switched off inside it, and
+is held to the same contract: no verdict as the last line, no receipt. Round 2 and later resume the
+Opus conversation; each vendor keeps its own conversation, so a round that goes back to Codex does
+not hand it an Opus id. The digest says so in plain words:
+
+```
+plan-sparring · round 1/3 · Opus claude-opus-5-5 · 41s
+note   Opus ran as fallback: Codex could not run: ERROR: Your workspace is out of credits. Add credits to continue.
+```
+
+The route labels still say Codex, because the gate reads them back. Which Claude login the fallback
+uses is `PLAN_SPARRING_FALLBACK_CLAUDE_CONFIG_DIR`; unset, it is whatever login the `claude` CLI
+uses in the calling environment. Auto mode runs on the fallback unchanged: same round budget, same
+halts.
 
 ## Two accounts
 
@@ -217,7 +246,9 @@ Which CLI is being called is *configuration*, not code — `PS_BACKEND_NAME` and
 `lib/common.sh`, because the route label the gate reads back is built from the name. The account
 list is configuration in the same sense; the only vendor-specific part of it, the variable that
 carries the home into the CLI, sits inside `ps_backend_run` with the rest of the protocol. Nothing outside
-those two functions knows how the CLI is invoked or how its output is shaped.
+those two functions knows how the CLI is invoked or how its output is shaped. The
+[fallback](#fallback-to-opus) sits next to them with the same contract: `ps_backend_exhausted`
+decides from the primary's log whether it may take over, `ps_fallback_run` calls it.
 
 ## Limits
 
@@ -242,6 +273,14 @@ Read these before you rely on it.
   normally takes its round with it unless `PLAN_SPARRING_KEEP` is set. A crash, a `kill`, or an end
   with `PLAN_SPARRING_OFF` set also leaves artifacts behind. These cleanup rules cover the plugin's
   files, not conversation history retained by the backend CLI or provider.
+- **The fallback is the same vendor as the Claude that wrote the plan.** An Opus review is a second
+  pass by a fresh conversation, not a second opinion from another vendor, so it is less independent
+  than Codex. The digest names every round it answered. With accounts configured, its receipt still
+  carries the round's Codex account, so the gate's account binding holds; that account did not
+  review the round.
+- **Telling a credit error from any other Codex failure reads Codex's log.** Lines that are a verbatim
+  line of the prompt are ignored, so a plan that mentions credits does not trigger it. A new wording
+  of the error that matches none of the patterns makes the round fail as before.
 - **A round does not survive the session it was started in.** Quit while planning and resume, and
   the route question comes back and the review starts from round one — the round ends when the
   session does, not when you come back to it.
@@ -258,9 +297,9 @@ Read these before you rely on it.
 bash tests/run.sh
 ```
 
-311 assertions against a fake backend: no network, no auth, no rate limit. They cover the route
+354 assertions against a fake backend: no network, no auth, no rate limit. They cover the route
 provenance, epoch binding, plan-hash binding, verdict parsing, the failure escape, the timeout,
-a transcript that has been truncated underneath a running round, the account binding, and every
+a transcript that has been truncated underneath a running round, the account binding, the Opus fallback, and every
 shape of receipt the
 gate must refuse to trust - a round that is not a whole number, a control character smuggled into
 a field, valid JSON with garbage after it.

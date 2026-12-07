@@ -90,8 +90,8 @@ auto_open() {
   elif [ "$(ps_account_count)" -eq 1 ]; then
     acct=$(ps_account_names)
   fi
-  if ! command -v "$PS_BACKEND_BIN" >/dev/null 2>&1; then
-    printf '[plan-sparring] #autoplan was ignored: the "%s" CLI is not on PATH, so no review can run. Tell the user once.\n' "$PS_BACKEND_BIN"
+  if ! ps_reviewer_available; then
+    printf '[plan-sparring] #autoplan was ignored: neither the "%s" CLI nor its fallback "%s" is on PATH, so no review can run. Tell the user once.\n' "$PS_BACKEND_BIN" "$PS_FALLBACK_BIN"
     return 0
   fi
   # A fresh phase per #autoplan: the previous task's plan, receipt and answers must not carry over.
@@ -269,11 +269,11 @@ UserPromptSubmit)
   ps_token > "$dir/id"
   if [ -f "$tp" ]; then wc -c 2>/dev/null < "$tp" | tr -d ' ' > "$dir/offset"; else echo 0 > "$dir/offset"; fi
 
-  if ! command -v "$PS_BACKEND_BIN" >/dev/null 2>&1; then
+  if ! ps_reviewer_available; then
     # Visible, not silent: "not installed" must be distinguishable from "plugin broken". The
     # marker keeps the gate consistent with what the user was just told.
     : > "$dir/skip"
-    printf '[plan-sparring] Installed, but the "%s" CLI was not found on PATH, so no sparring route is offered and planning continues normally. Mention this to the user once, briefly.\n' "$PS_BACKEND_BIN"
+    printf '[plan-sparring] Installed, but the "%s" CLI was not found on PATH, and neither was its fallback "%s", so no sparring route is offered and planning continues normally. Mention this to the user once, briefly.\n' "$PS_BACKEND_BIN" "$PS_FALLBACK_BIN"
     exit 0
   fi
 
@@ -373,8 +373,8 @@ PreToolUse)
   # account changed - otherwise this switch would deadlock against that refusal.
   printf '%s' "$acct" > "$dir/account" 2>/dev/null
 
-  if ! command -v "$PS_BACKEND_BIN" >/dev/null 2>&1; then
-    deny "plan-sparring · $PS_BACKEND_BIN not found on PATH" "This plan is on the \"$route\" route, but the \"$PS_BACKEND_BIN\" CLI is not on PATH, so no review can be produced. $(ask_route "Sparring unavailable") Picking \"$PS_LABEL_DIRECT\" switches this plan to the unreviewed route."
+  if ! ps_reviewer_available; then
+    deny "plan-sparring · $PS_BACKEND_BIN not found on PATH" "This plan is on the \"$route\" route, but neither the \"$PS_BACKEND_BIN\" CLI nor its fallback \"$PS_FALLBACK_BIN\" is on PATH, so no review can be produced. $(ask_route "Sparring unavailable") Picking \"$PS_LABEL_DIRECT\" switches this plan to the unreviewed route."
   fi
 
   id=$(cat "$dir/id" 2>/dev/null || true)

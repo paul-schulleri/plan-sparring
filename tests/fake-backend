@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 # Stand-in for the real CLI so the tests need no network, no auth and no rate limit.
 # FAKE_MODE: agreed | objections | garbage | trailing | fail | empty | hang | nosummary | many
-#            | prosemarker | longutf8 | twoids | home
+#            | prosemarker | longutf8 | twoids | home | credits | echofail
 set -uo pipefail
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 echo "session id: 0123abcd-dead-beef-0000-000000000001"
 case "${FAKE_MODE:-agreed}" in
   fail)  echo "boom" >&2; exit 3 ;;
+  # The real CLI echoes the prompt - the plan with it - into its log, then prints the error on a
+  # line of its own. Measured on 2026-12-07 with codex 0.164.0.
+  credits)  printf 'user\n%s\n' "${!#}"
+            echo "ERROR: Your workspace is out of credits. Add credits to continue." >&2; exit 1 ;;
+  # Same echo, unrelated error: a plan that MENTIONS credits must not turn this into a fallback.
+  echofail) printf 'user\n%s\n' "${!#}"; echo "ERROR: stream disconnected" >&2; exit 1 ;;
   empty) : > "$out"; exit 0 ;;
   hang)  exec sleep "${PS_HANG_SECS:-987}" ;;   # duration doubles as this run's pgrep marker
   garbage)  printf 'service unavailable\n' > "$out" ;;

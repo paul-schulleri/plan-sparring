@@ -14,6 +14,21 @@ PS_TIMEOUT="${PLAN_SPARRING_TIMEOUT:-600}"
 # After this many rounds without agreement the gate stops demanding more and asks the user.
 PS_MAX_ROUNDS="${PLAN_SPARRING_MAX_ROUNDS:-3}"
 
+# The reviewer that takes a round over when the primary cannot run at all: its CLI is missing, or it
+# refused the round over credits, quota or login. Its protocol is ps_fallback_run() next to the swap
+# point. Not part of the route labels - the gate reads those back, and they name PS_BACKEND_NAME.
+PS_FALLBACK_NAME="Opus"
+PS_FALLBACK_BIN="${PLAN_SPARRING_FALLBACK_BIN:-claude}"
+PS_FALLBACK_MODEL="claude-opus-5-5"
+# Empty means the CLI's own default login. Which account that is belongs to the user, not here.
+PS_FALLBACK_CONFIG_DIR="${PLAN_SPARRING_FALLBACK_CLAUDE_CONFIG_DIR:-}"
+
+# Can any reviewer run? Without the fallback in here, someone with no Codex at all would get the
+# skip bypass and an auto phase that refuses to open - exactly the case the fallback exists for.
+ps_reviewer_available() {
+  command -v "$PS_BACKEND_BIN" >/dev/null 2>&1 || command -v "$PS_FALLBACK_BIN" >/dev/null 2>&1
+}
+
 # --- accounts ----------------------------------------------------------------
 # One login per home directory: the CLI keeps and refreshes its own tokens in there, so choosing
 # an account is choosing a directory and nothing else - there is no secret for this plugin to hold.
